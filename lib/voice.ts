@@ -16,12 +16,20 @@ export type Clip = {
 
 const clips = new Set<Clip>();
 
+// While a live call is open (lib/live-voice.ts), the live voice says every
+// phrase: clips are made by it, and nothing is fetched or spoken here.
+let live: { clip(text: string): Clip } | null = null;
+export function setLiveVoice(voice: { clip(text: string): Clip } | null) {
+  live = voice;
+}
+export const liveVoiceOn = () => live !== null;
+
 // Voices of short lines fetched once ahead of time, so they can be said at once.
 const kept = new Map<string, Blob>();
 const keeping = new Set<string>();
 
 export function keepClips(texts: string[]) {
-  if (typeof window === "undefined" || serverVoice === false) return;
+  if (typeof window === "undefined" || serverVoice === false || live) return;
   for (const text of texts) {
     if (kept.has(text) || keeping.has(text)) continue;
     keeping.add(text);
@@ -39,6 +47,7 @@ export function keepClips(texts: string[]) {
 export const keptClip = (text: string): Clip => prepareClip(text, kept.get(text));
 
 export function prepareClip(text: string, audio?: Blob): Clip {
+  if (live) return live.clip(text);
   let stopped = false;
   let el: HTMLAudioElement | null = null;
   let url: string | null = null;
