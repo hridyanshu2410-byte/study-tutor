@@ -18,7 +18,8 @@ import {
 import type { Beat, PublicTurn, TurnEnd, TutorRequest } from "@/lib/tutor";
 import { retime, speechMs, strokeAt, TurnPlanner, type Mark, type PenPlan } from "@/lib/handwriting";
 import type { Box } from "@/lib/ink";
-import { Conversation, keepClips, keptClip, prepareClip, speechInputSupported, stopSpeaking, type Clip } from "@/lib/voice";
+import { Conversation, keepClips, keptClip, liveVoiceOn, prepareClip, setLiveVoice, speechInputSupported, stopSpeaking, type Clip } from "@/lib/voice";
+import { LiveVoice, liveAvailable } from "@/lib/live-voice";
 import { ALL_LINES, thinkingAloud } from "@/lib/thinking-aloud";
 import { useStudyMemory } from "@/lib/memory-store";
 import type { AnkiNote } from "@/lib/anki";
@@ -141,6 +142,9 @@ const TUTOR_INK = "#c2410c";
 const WATCH_MS = 1500;
 const STORAGE_KEY = "study-tutor:page:v2";
 
+// What listens to the student: the browser's speech recognition (Conversation) or the live call (LiveVoice).
+type Ear = { readonly active: boolean; start(): void; stop(): void; pause(): void; resume(): void };
+
 export default function StudyCanvas({ account }: { account: Account | null }) {
   const pageKey = account ? `${STORAGE_KEY}:${account.userId}` : STORAGE_KEY;
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -184,7 +188,15 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
   const pauseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const changedSinceTutor = useRef(false);
   const undoStack = useRef<Stroke[][]>([]);
-  const ear = useRef<Conversation | null>(null);
+  // The ear in use: the live call (full duplex) when this server has it, otherwise the browser's.
+  const ear = useRef<Ear | null>(null);
+  const classicEar = useRef<Conversation | null>(null);
+  const liveEar = useRef<LiveVoice | null>(null);
+  const liveOk = useRef(false); // the server offers live voice and it has worked here
+  const [liveOn, setLiveOn] = useState(false); // a live call is open
+  const [liveWanted, setLiveWanted] = useState(true); // the student's choice (Live voice / Classic voice)
+  const liveWantedRef = useRef(true);
+  const [liveOffered, setLiveOffered] = useState(false); // this server has live voice
   const hearing = useRef(false);
   const inFlight = useRef<{ trigger: TutorRequest["trigger"]; speech: string | null; abort: AbortController; turn: number; calledAt: number } | null>(null);
   const lastPenAt = useRef(0);
@@ -223,7 +235,12 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
   const [muted, setMuted] = useState(false);
   const [canListen, setCanListen] = useState(false);
   // The mic turns on with the first touch of the page, unless the student turned it off.
-  const [micOn, setMicOn] = useState(false);
+  const [micOnState, setMicOnState] = useState(false);
+  const micOn = useRef(false);
+  const setMicOn = (on: boolean) => {
+    micOn.current = on;
+    setMicOnState(on);
+  };
   const micDeclined = useRef(false);
   const [heard, setHeard] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -263,7 +280,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     sessionId.current = crypto.randomUUID();
     stats.current = newStats();
     setCanListen(speechInputSupported());
-    ear.current = new Conversation({
+    classicEar.current = ear.current = new Conversation({
       onUtterance: (text) => {
         const log = rec();
         if (log) log.push({ t: log.now(speechFrom.current ?? undefined), type: "speech", who: "student", text, end: log.now() });
@@ -281,6 +298,79 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
         setMicOn(false);
         setError(reason);
       },
+    });
+    // The live call: listens while it talks, so it can be interrupted and say "mm-hm".
+    try {
+      const v = localStorage.getItem("coink:voice") ?? new URLSearchParams(location.search).get("voice");
+      if (v === "classic") {
+        liveWantedRef.current = false;
+        setLiveWanted(false);
+      }
+    } catch {
+      // storage blocked: live by default
+    }
+    const live = new LiveVoice({
+      onTurn: (text) => {
+        if (!hostRoom.current && !blockSurveyOpen.current) askTutor("spoke", text);
+      },
+      onStudentLine: (text, start, end) => {
+        const log = rec();
+        if (log) log.push({ t: log.now(start), type: "speech", who: "student", text, end: log.now(end) });
+      },
+      onTutorLine: (text, start, end) => {
+        // the voice's own words; a board turn's phrases are recorded with their beats
+        if (show.current) return;
+        const log = rec();
+        if (log) log.push({ t: log.now(start), type: "speech", who: "tutor", text, end: log.now(end), aside: true, voice: "audio" });
+        setCaption(text);
+      },
+      onHearing: (h) => {
+        hearing.current = h;
+        setHeard(h);
+      },
+      onBargeIn: () => {
+        // they talked over the board turn: the phrase being drawn finishes, the rest never reaches the page
+        const s = show.current;
+        if (!s) return;
+        const log = rec();
+        if (log) log.push({ t: log.now(), type: "interrupt", by: "spoke", turn: s.turn, beat: s.playing ? s.acts.indexOf(s.playing) + 1 : null, during: "speaking" });
+        stopShow();
+        settle();
+      },
+      onStop: () => {
+        const s = show.current;
+        const log = rec();
+        if (log && (s || inFlight.current)) log.push({ t: log.now(), type: "interrupt", by: "stop", turn: s?.turn ?? inFlight.current?.turn ?? null, beat: s?.playing ? s.acts.indexOf(s.playing) + 1 : null, during: s ? "speaking" : "thinking" });
+        hush();
+      },
+      onState: (st) => {
+        setLiveVoice(st === "live" ? live : null);
+        setLiveOn(st === "live");
+      },
+      onEnded: (reason, fallback) => {
+        setLiveVoice(null);
+        setLiveOn(false);
+        if (ear.current !== live) return;
+        ear.current = classicEar.current;
+        if (fallback) {
+          // live voice doesn't work here: carry on with the browser's ear and the classic voice
+          liveOk.current = false;
+          if (reason) console.warn(`live voice: ${reason}`);
+          if (micOn.current) ear.current?.start();
+          return;
+        }
+        micOn.current = false;
+        setMicOn(false);
+        if (reason) setError(reason);
+      },
+    });
+    live.watchBoard(() => Boolean(inFlight.current || show.current));
+    liveEar.current = live;
+    void liveAvailable().then((ok) => {
+      liveOk.current = ok;
+      setLiveOffered(ok);
+      // the live call doesn't need the browser's speech recognition
+      if (ok) setCanListen(true);
     });
     document.fonts?.ready.then(() => (dirty.current = true));
     tutorFont.current = `${getComputedStyle(document.documentElement).getPropertyValue("--font-tutor").trim() || "cursive"}, cursive`;
@@ -302,6 +392,12 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     void startRecording();
     const onHide = () => void recorder.current.save(false);
     window.addEventListener("pagehide", onHide);
+    // a live call is billed by the minute: hang up when the tab is hidden; the next touch of the page calls again
+    const onVisible = () => {
+      if (document.visibilityState !== "hidden" || ear.current !== liveEar.current || !liveEar.current?.active) return;
+      liveEar.current.stop();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     // the voices of the things said while thinking, fetched once so they come out at once
     const warm = setTimeout(() => !stateRef.current.muted && keepClips(ALL_LINES), 2500);
     // In research mode the account copy of the page wins, unless the tester
@@ -325,6 +421,8 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     return () => {
       clearTimeout(warm);
       window.removeEventListener("pagehide", onHide);
+      document.removeEventListener("visibilitychange", onVisible);
+      liveEar.current?.stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -646,6 +744,8 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
       } else if (show.current) return; // never glance while still talking
 
       if (trigger !== "pause") noteStudent(trigger, speech, watched);
+      // the phrases of a turn nobody asked for out loud don't answer a delegation of the live voice
+      if (trigger !== "spoke") liveEar.current?.setDelegation(null);
       const abort = new AbortController();
       const turn = log?.nextTurn() ?? 0;
       const calledAt = performance.now();
@@ -660,7 +760,8 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
       setTutorState("thinking");
       setError(null);
       // Something natural, said at once while the answer is worked out, unless the answer starts first.
-      const line = trigger === "pause" || stateRef.current.muted ? null : thinkingAloud(trigger, speech, paper.current?.ref.title ?? null);
+      // (the live voice says its own, in its own words)
+      const line = trigger === "pause" || stateRef.current.muted || liveVoiceOn() ? null : thinkingAloud(trigger, speech, paper.current?.ref.title ?? null);
       if (line) {
         const clip = keptClip(line.text);
         setTimeout(() => {
@@ -941,7 +1042,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     const region = [...marks.flatMap((m) => m.boxes), ...(plan.box ? [plan.box] : []), ...(model ? [{ x: model.x, y: model.y, w: model.w, h: model.h }] : [])].reduce<Box | null>((a, b) => (a ? unionBox(a, b) : b), null);
     let clip = ahead?.get(beat.say) ?? null;
     ahead?.delete(beat.say);
-    if (!clip && beat.say && !stateRef.current.muted) clip = prepareClip(beat.say);
+    if (!clip && beat.say && (!stateRef.current.muted || liveVoiceOn())) clip = prepareClip(beat.say);
     s.acts.push({ beat, model, ink, clip, region, figure: plan.figure ?? null, started: false, voiceDone: false, inkDone: !ink });
     const log = rec();
     if (log)
@@ -1310,6 +1411,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
   const hush = () => {
     stopShow();
     stopSpeaking();
+    if (ear.current === liveEar.current && liveEar.current?.active) liveEar.current.hush();
     quietAside();
     inFlight.current?.abort.abort();
     inFlight.current = null;
@@ -1783,11 +1885,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     if (e.pointerType === "pen") penSeen.current = true;
     glide.current = null;
     // The first touch of the page starts the conversation.
-    if (!ear.current?.active && !micDeclined.current && speechInputSupported()) {
-      ear.current?.start();
-      setMicOn(true);
-      if (stateRef.current.tutorState === "speaking") ear.current?.pause();
-    }
+    if (!ear.current?.active && !micDeclined.current) startEar();
 
     const touches = [...pointers.current.values()].filter((p) => p.type === "touch");
     if (touches.length >= 2) {
@@ -2361,6 +2459,35 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     save();
   };
 
+  // The live call is used when this server has it and nothing in the session
+  // needs the classic voice: a human tutor in the room, a study block, or a
+  // manner switch (those study the classic voice's timing, so they keep it).
+  const liveAllowed = () =>
+    liveOk.current && liveWantedRef.current && !hostRoom.current && !blocksRef.current && !blockSurveyOpen.current && !Object.values(manners.current).some(Boolean);
+
+  // Starts listening with the right ear.
+  const startEar = () => {
+    const want = liveAllowed() ? liveEar.current : classicEar.current;
+    if (ear.current !== want && ear.current?.active) ear.current.stop();
+    ear.current = want;
+    if (!ear.current) return false;
+    if (ear.current === classicEar.current && !speechInputSupported()) return false;
+    ear.current.start();
+    setMicOn(true);
+    if (stateRef.current.tutorState === "speaking") ear.current.pause();
+    return true;
+  };
+
+  // Something changed what the session allows (a room, a block, a switch): move to the right ear.
+  const recheckEar = () => {
+    const want = liveAllowed() ? liveEar.current : classicEar.current;
+    if (ear.current === want) return;
+    const wasOn = Boolean(ear.current?.active);
+    ear.current?.stop();
+    ear.current = want;
+    if (wasOn) startEar();
+  };
+
   const toggleMic = () => {
     if (ear.current?.active) {
       ear.current.stop();
@@ -2370,9 +2497,18 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     }
     micDeclined.current = false;
     setError(null);
-    ear.current?.start();
-    setMicOn(true);
-    if (stateRef.current.tutorState === "speaking") ear.current?.pause();
+    startEar();
+  };
+
+  const chooseLive = (on: boolean) => {
+    liveWantedRef.current = on;
+    setLiveWanted(on);
+    try {
+      localStorage.setItem("coink:voice", on ? "live" : "classic");
+    } catch {
+      // only a preference
+    }
+    recheckEar();
   };
 
   // Tapping the tutor while it talks cuts it short, like raising a hand.
@@ -2392,6 +2528,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
   const setMannersNow = (m: Manners) => {
     manners.current = m;
     setMannersShown(m);
+    recheckEar();
     try {
       sessionStorage.setItem("coink:break", Object.entries(m).filter(([, v]) => v).map(([k]) => k).join(","));
     } catch {
@@ -2461,6 +2598,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
       onSaid: (text) => setCaption(text),
     });
     hostRoom.current = r;
+    recheckEar();
     await recorder.current.stopVoice();
     await startRecording();
     setRoom({ code, link, status: "connecting", guest: null, call: null, offsetMs: null });
@@ -2473,6 +2611,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     if (!r) return;
     await r.close();
     hostRoom.current = null;
+    recheckEar();
     setRoom(null);
     save();
     sessionId.current = crypto.randomUUID();
@@ -2487,6 +2626,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     setBlocks(b);
     manners.current = mannersFor(b.order[b.index]);
     setMannersShown(manners.current);
+    recheckEar();
     newProblem(); // a fresh page and a new recording, with this block's manners
     setCaption(`Part ${b.index + 1} of ${b.order.length}. Write your problem anywhere on the page.`);
   };
@@ -2519,6 +2659,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
     setBlocks(null);
     manners.current = KEPT;
     setMannersShown(KEPT);
+    recheckEar();
     sessionId.current = crypto.randomUUID();
     restartRecording();
     setCaption(message);
@@ -2541,7 +2682,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
           : "Thinking"
         : heard
           ? "Hearing you"
-          : micOn
+          : micOnState
             ? "Listening"
             : "";
 
@@ -2884,7 +3025,7 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
 
       <footer className={mode === "review" ? "tutor reviewing" : "tutor"}>
         <button
-          className={`presence ${tutorState}${heard ? " hearing" : micOn ? " listening" : ""}`}
+          className={`presence ${tutorState}${heard ? " hearing" : micOnState ? " listening" : ""}`}
           onClick={interrupt}
           aria-label={tutorState === "speaking" ? "Stop talking" : "Tutor"}
           title={status}
@@ -2919,8 +3060,17 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
         )}
         <div className="actions">
           {canListen && (
-            <button className={micOn ? "talk on" : "talk"} onClick={toggleMic} aria-pressed={micOn}>
-              {micOn ? "Mic on" : "Mic off"}
+            <button className={micOnState ? "talk on" : "talk"} onClick={toggleMic} aria-pressed={micOnState}>
+              {micOnState ? (liveOn ? "Live call" : "Mic on") : "Mic off"}
+            </button>
+          )}
+          {liveOffered && (
+            <button
+              onClick={() => chooseLive(!liveWanted)}
+              aria-pressed={liveWanted}
+              title={liveWanted ? "Live voice: talk over each other, interrupt, small talk answered at once. Click for the classic voice." : "Classic voice: the tutor listens, then talks. Click for the live voice."}
+            >
+              {liveWanted ? "Voice: live" : "Voice: classic"}
             </button>
           )}
           <button onClick={() => askTutor("asked")} disabled={tutorState === "thinking"}>
@@ -2933,11 +3083,12 @@ export default function StudyCanvas({ account }: { account: Account | null }) {
           )}
           <button
             onClick={() => {
-              if (!stateRef.current.muted) {
-                stateRef.current.muted = true;
-                silenceShow();
-              }
-              setMuted((m) => !m);
+              const next = !stateRef.current.muted;
+              // on a live call the voice only goes quiet: the words still pace the pen
+              if (liveVoiceOn()) liveEar.current?.setMuted(next);
+              else if (next) silenceShow();
+              stateRef.current.muted = next;
+              setMuted(next);
             }}
             aria-pressed={muted}
           >
